@@ -33,6 +33,20 @@ namespace ZstdSeekable
         public int WindowCompressionLevel { get; set; } = 3;
 
         /// <summary>
+        /// Shorter windows to try storing at each mid-frame resume point, in bytes. A resume point
+        /// only needs as much of the window as the data after it references: a stream written by
+        /// multithreaded zstd (<c>zstd -T0</c>, as Clonezilla writes) starts each job with fresh
+        /// matches that reach back at most a job overlap (256 KiB at level 3), not the whole window.
+        /// The build resumes a shadow decoder from each candidate and stores the shortest one that
+        /// reproduces the next window's worth of output byte for byte. No match reaches back further
+        /// than a window, so that output is the last that could need the missing bytes; when no
+        /// candidate gets that far, the full window is stored. Each candidate costs one extra decode
+        /// of a window's worth of data per point. Empty stores full windows, as before 0.5.0.
+        /// Default 0, 256 KiB and 1 MiB.
+        /// </summary>
+        public int[] WindowTrimCandidates { get; set; } = [0, 256 * 1024, 1024 * 1024];
+
+        /// <summary>
         /// Minimum length of a single-repeated-byte run (zeros in disk images, 0xFF in flash dumps)
         /// to record as a <see cref="ZstdFillSpan"/>, letting reads inside it skip decompression
         /// entirely. Clamped to ≥256 KiB; set to <see cref="long.MaxValue"/> to disable.

@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Microsoft.Extensions.Logging;
@@ -840,6 +841,13 @@ namespace ZstdSeekable
             var sealedPoints = sink.SealedPoints;
             var compressedTotal = compressed.Length;
 
+            //window trimming (0.5.0): the candidate lengths, shortest first. A point's window is stored
+            //as the shortest a shadow decoder proves sufficient (ZstdIndexOptions.WindowTrimCandidates).
+            var trimCandidates = (options.WindowTrimCandidates ?? []).Where(length => length >= 0).Distinct().OrderBy(length => length).ToArray();
+            var trimmedPoints = 0;
+            long windowBytesStored = 0, windowBytesSnapshotted = 0;
+            PendingPoint? pending = null;
+
             if (resume != null)
                 logger?.LogInformation("Resuming the zstd random-access index from uncompressed offset {Offset:N0} ({Count:N0} sealed records kept; exact state needs no fast-forward decode).",
                                        resume.Point.UncompressedOffset, sealedPoints.Count + sink.FillSpans.Count);
@@ -882,8 +890,11 @@ namespace ZstdSeekable
                 long lastPointOffset = 0;
                 long lastProgressReportAt = 0;
 
-                //rolling ring of true output (window snapshots), indexed by absolute position % windowSize
+                //rolling ring of true output (window snapshots), indexed by absolute position % windowSize.
+                //It holds true output only from ringValidFrom on: a frame start (nothing before it can be
+                //referenced), or a resume point less its stored window, which may be trimmed.
                 var ring = Array.Empty<byte>();
+                long ringValidFrom = 0;
                 long frameWindowSize = 0;
                 byte frameWindowDescriptor = 0;
                 var frameHasChecksum = false;
@@ -928,24 +939,49 @@ namespace ZstdSeekable
                     fillRunLength = truth.Length - tailStart;
                 }
 
+                //the last min(window, valid output) bytes of true output, oldest first
                 byte[] SnapshotWindow()
                 {
-                    var size = (int)Math.Min(uncompressedPos, frameWindowSize);
+                    var size = (int)Math.Min(uncompressedPos - ringValidFrom, frameWindowSize);
                     var snapshot = new byte[size];
                     if (size > 0)
                     {
-                        var ringPos = (int)(uncompressedPos % frameWindowSize);
-                        if (uncompressedPos <= frameWindowSize)
-                        {
-                            Array.Copy(ring, 0, snapshot, 0, size);
-                        }
-                        else
-                        {
-                            Array.Copy(ring, ringPos, snapshot, 0, frameWindowSize - ringPos);
-                            Array.Copy(ring, 0, snapshot, frameWindowSize - ringPos, ringPos);
-                        }
+                        var start = (int)((uncompressedPos - size) % frameWindowSize);
+                        var first = (int)Math.Min(size, frameWindowSize - start);
+                        Array.Copy(ring, start, snapshot, 0, first);
+                        if (first < size) Array.Copy(ring, 0, snapshot, first, size - first);
                     }
                     return snapshot;
+                }
+
+                //Seals the point on trial: with the shortest window whose shadow reproduced the output when
+                //proven (a window's worth of output, or the frame's end), otherwise with the full window.
+                void SealPending(bool proven)
+                {
+                    if (pending == null) return;
+                    var window = proven && pending.Trials.Count > 0 ? pending.Trials[0].Window : pending.FullWindow;
+                    var windowCompressed = window.Length == 0 ? [] : windowCompressor.Wrap(window).ToArray();
+                    sink.Append(pending.Point, windowCompressed, pending.EntropyCompressed);
+                    if (window.Length < pending.FullWindow.Length) trimmedPoints++;
+                    windowBytesStored += window.Length;
+                    pending.Dispose();
+                    pending = null;
+                }
+
+                //Feeds the point on trial's shadows the block the true decode just produced (truth).
+                void FeedPending(ReadOnlySpan<byte> block, ReadOnlySpan<byte> truth)
+                {
+                    if (pending == null) return;
+                    for (var i = pending.Trials.Count - 1; i >= 0; i--)
+                    {
+                        if (pending.Trials[i].Shadow.FeedAndCompare(block, truth).Ok) continue;
+                        pending.Trials[i].Shadow.Dispose();
+                        pending.Trials.RemoveAt(i);
+                    }
+                    if (pending.Trials.Count == 0)
+                        SealPending(proven: false);
+                    else if (uncompressedPos + truth.Length - pending.Start >= frameWindowSize)
+                        SealPending(proven: true);     //beyond here no match can reach back past the point
                 }
 
                 void CompleteSamplingShadow()
@@ -958,6 +994,9 @@ namespace ZstdSeekable
 
                 void PlantExactPoint(long boundaryCompressedOffset)
                 {
+                    //a point still on trial when the next one is due (spans shorter than a window) keeps its full window
+                    SealPending(proven: false);
+
                     var window = SnapshotWindow();
                     var state = ZstdExactState.Capture(main);
                     if (!state.TryGetSymbolicPointers(out var ptrClasses, out var ptrOffsets))
@@ -981,9 +1020,29 @@ namespace ZstdSeekable
                         PtrClasses = ptrClasses,
                         PtrOffsets = ptrOffsets,
                     };
-                    var windowCompressed = window.Length == 0 ? [] : windowCompressor.Wrap(window).ToArray();
                     var entropyCompressed = windowCompressor.Wrap(state.Entropy).ToArray();
-                    sink.Append(point, windowCompressed, entropyCompressed);        //sealed immediately
+                    windowBytesSnapshotted += window.Length;
+
+                    //a shadow for each shorter window; the point is sealed once they have shown which suffice
+                    var trials = new List<TrimTrial>();
+                    foreach (var length in trimCandidates)
+                    {
+                        if (length >= window.Length) break;
+                        var trimmed = length == 0 ? [] : window.AsSpan(window.Length - length).ToArray();
+                        var shadow = new ExactResumeShadow(trimmed, frameWindowDescriptor, state);
+                        if (shadow.Healthy) trials.Add(new TrimTrial(trimmed, shadow));
+                        else shadow.Dispose();
+                    }
+                    if (trials.Count > 0)
+                    {
+                        pending = new PendingPoint(point, window, entropyCompressed, uncompressedPos, trials);
+                    }
+                    else
+                    {
+                        var windowCompressed = window.Length == 0 ? [] : windowCompressor.Wrap(window).ToArray();
+                        sink.Append(point, windowCompressed, entropyCompressed);        //sealed immediately
+                        windowBytesStored += window.Length;
+                    }
                     lastPointOffset = uncompressedPos;
 
                     //sampled verification: the shadow armed at the previous point has now survived
@@ -1044,6 +1103,8 @@ namespace ZstdSeekable
                             }
                         }
 
+                        FeedPending(block, truth);
+
                         uncompressedPos += produced;
 
                         if (reader.Position - lastProgressReportAt >= 16 * 1024 * 1024)
@@ -1052,6 +1113,9 @@ namespace ZstdSeekable
                             ReportProgress(progress, reader.Position, compressedTotal, uncompressedPos, sealedPoints.Count);
                         }
                     }
+
+                    //the shadows reproduced the frame to its end, and the next frame starts afresh
+                    SealPending(proven: true);
 
                     //frame end: the ORIGINAL frame may carry a 4-byte content checksum. A fresh
                     //frame's decoder expects (and validates) it; a resumed frame's synthetic header
@@ -1105,6 +1169,8 @@ namespace ZstdSeekable
                         {
                             ring[(uncompressedPos - resume.WindowRaw.Length + i) % frameWindowSize] = resume.WindowRaw[i];
                         }
+                        //the stored window may be trimmed: earlier output is unknown, and was proven unreferenced
+                        ringValidFrom = uncompressedPos - resume.WindowRaw.Length;
 
                         if (resume.WindowRaw.Length > 0)
                         {
@@ -1136,6 +1202,7 @@ namespace ZstdSeekable
 
                     if (frameWindowSize > 1L << 30) throw new InvalidDataException($"zstd window {frameWindowSize:N0} too large to index.");
                     if (ring.Length < frameWindowSize) ring = new byte[frameWindowSize];
+                    ringValidFrom = uncompressedPos;    //a frame can't reference anything before its start
 
                     //a frame start is a perfect (stateless) resume point, sealed immediately
                     if (skipNextFrameStartPlant)
@@ -1163,15 +1230,41 @@ namespace ZstdSeekable
                 sink.Finalise(uncompressedPos);
                 ReportProgress(progress, compressedTotal, compressedTotal, uncompressedPos, sealedPoints.Count);
 
-                logger?.LogInformation("Finished the zstd index: {Count:N0} exact resume points ({Verified:N0} byte-verified), {Fills:N0} fill spans.",
-                                       sealedPoints.Count, verified, sink.FillSpans.Count);
+                logger?.LogInformation("Finished the zstd index: {Count:N0} exact resume points ({Verified:N0} byte-verified), {Fills:N0} fill spans. "
+                                       + "{Trimmed:N0} windows stored shorter: {Stored:N0} of {Snapshotted:N0} window bytes kept.",
+                                       sealedPoints.Count, verified, sink.FillSpans.Count, trimmedPoints, windowBytesStored, windowBytesSnapshotted);
                 return new BuildResult(sealedPoints, sink.FillSpans, uncompressedPos);
             }
             finally
             {
                 Methods.ZSTD_freeDCtx(main);
                 samplingShadow?.Dispose();
+                pending?.Dispose();
                 if (resumeWindowPin.IsAllocated) resumeWindowPin.Free();
+            }
+        }
+
+        //A shorter window on trial at a resume point, and the shadow decoder resumed from it.
+        sealed class TrimTrial(byte[] window, ExactResumeShadow shadow)
+        {
+            public byte[] Window { get; } = window;
+            public ExactResumeShadow Shadow { get; } = shadow;
+        }
+
+        //A resume point held back from the sink until its trials show which shorter windows suffice. The
+        //trials stay shortest first; one that fails is dropped.
+        sealed class PendingPoint(ZstdIndexPoint point, byte[] fullWindow, byte[] entropyCompressed, long start, List<TrimTrial> trials) : IDisposable
+        {
+            public ZstdIndexPoint Point { get; } = point;
+            public byte[] FullWindow { get; } = fullWindow;
+            public byte[] EntropyCompressed { get; } = entropyCompressed;
+            public long Start { get; } = start;
+            public List<TrimTrial> Trials { get; } = trials;
+
+            public void Dispose()
+            {
+                foreach (var trial in Trials) trial.Shadow.Dispose();
+                Trials.Clear();
             }
         }
 
