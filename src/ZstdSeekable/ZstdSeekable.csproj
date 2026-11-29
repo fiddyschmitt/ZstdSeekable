@@ -10,8 +10,8 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
 
     <PackageId>ZstdSeekable</PackageId>
-    <Version>0.5.0</Version>
-    <PackageReleaseNotes>Shorter window snapshots: each mid-frame resume point now stores the shortest of ZstdIndexOptions.WindowTrimCandidates (by default none, 256 KiB and 1 MiB) that a shadow decoder proves sufficient - it reproduces the next window of output byte for byte, past which no match can reach back - else the full window. Indexes of streams written by multithreaded zstd (zstd -T0, as Clonezilla writes) shrink about 13x (a 135 GB Clonezilla partition: 2.15 GB to 160 MB). The index format is unchanged: older readers load the new indexes, and older indexes still load.</PackageReleaseNotes>
+    <Version>0.5.1</Version>
+    <PackageReleaseNotes>Indexes no longer carry leftover memory. Each mid-frame resume point snapshots zstd's whole entropy-table struct, and zstd leaves the parts of it a decode never reads uninitialised, so a snapshot held whatever that memory held before: leftovers of other data in the process that built the index. Indexes of the same stream differed from build to build and compressed worse: one came out at 2.46 MB in a long-running process and 1.18 MB in a fresh one. The build now zeroes those tables before it decodes, so an index depends only on the stream and the options. The format is unchanged. Indexes built by 0.4.0 to 0.5.0 still load; rebuild them to drop the leftovers they hold.</PackageReleaseNotes>
     <Authors>fiddyschmitt</Authors>
     <Description>Random-access (seekable) reading of zstandard streams: reads and writes the official zstd seekable format, and builds a verified resume-point index for ordinary (non-seekable) zstd streams.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

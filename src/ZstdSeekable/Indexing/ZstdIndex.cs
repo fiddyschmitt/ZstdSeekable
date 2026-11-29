@@ -831,6 +831,10 @@ namespace ZstdSeekable
             return windowBase + (windowBase / 8) * mantissa;
         }
 
+        //test seam: called with each build's new decoder before it decodes anything, so a test can stand in for an
+        //allocator that hands back used memory (SnapshotMemoryTests)
+        internal static Action<IntPtr>? BuildDecoderCreatedForTests;
+
         static unsafe BuildResult BuildCore(Stream compressed, IIndexSink sink,
             ZstdIndexOptions options, IProgress<ZstdIndexProgress>? progress, CancellationToken cancellationToken, ResumeSeed? resume)
         {
@@ -858,6 +862,9 @@ namespace ZstdSeekable
             using var windowCompressor = new ZstdSharp.Compressor(options.WindowCompressionLevel);
 
             var main = Methods.ZSTD_createDCtx();
+            BuildDecoderCreatedForTests?.Invoke((IntPtr)main);
+            //the resume points snapshot main's entropy tables whole, parts zstd never initialises included (0.5.1)
+            ZstdExactState.ClearEntropy(main);
             Methods.ZSTD_DCtx_setParameter(main, ZSTD_dParameter.ZSTD_d_windowLogMax, 31);
 
             //---- fill-run tracker: long single-byte runs of the true output become fill-span

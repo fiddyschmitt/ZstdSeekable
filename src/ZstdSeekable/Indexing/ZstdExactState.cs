@@ -39,6 +39,17 @@ namespace ZstdSeekable
 
         public static int EntropyStructSize => sizeof(ZSTD_entropyDTables_t);
 
+        /// <summary>
+        /// Zeroes dctx->entropy. zstd never initialises the parts of it that a decode doesn't read
+        /// (each table's entries past its current size, and the table-building workspace; in one sample
+        /// 6.5 KB of the 27 KB). A snapshot copies the whole struct, so without this it carries
+        /// whatever that memory held before - leftovers of other data in the process, which differ
+        /// from build to build, compress poorly and end up in the index file (before 0.5.1). Call it
+        /// on a new DCtx, before it decodes anything: everything a decode reads is set at frame start.
+        /// </summary>
+        public static void ClearEntropy(ZSTD_DCtx_s* dctx) =>
+            new Span<byte>(&dctx->entropy, sizeof(ZSTD_entropyDTables_t)).Clear();
+
         /// <summary>Captures the carried state from a streaming DCtx positioned at a block boundary
         /// (the previous block fully decoded and flushed).</summary>
         public static ZstdExactState Capture(ZSTD_DCtx_s* dctx)
